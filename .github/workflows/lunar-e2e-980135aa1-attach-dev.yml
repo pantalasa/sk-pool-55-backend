@@ -1,0 +1,378 @@
+name: lunar-e2e-980135aa1-attach-dev
+on:
+  push:
+    paths:
+      - .github/workflows/lunar-e2e-980135aa1-attach-dev.yml
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      LUNAR_HUB_HOST: 47412709750-github-1-9c2a00db0c9a.e2e.demo.earthly.dev
+      LUNAR_HUB_GRPC_PORT: "443"
+      LUNAR_HUB_HTTP_PORT: "443"
+      LUNAR_HUB_INSECURE: "false"
+      LUNAR_HUB_TOKEN: token
+      LUNAR_STRICT_MODE: "true"
+    steps:
+      - name: start tracer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$(uname -m)" in aarch64) arch=arm64 ;; x86_64) arch=amd64 ;; *) exit 1 ;; esac
+          [ "$arch" = arm64 ] || { echo "::error::$(uname -m) runner for an arm64 job"; exit 1; }
+          dir="$RUNNER_TEMP/lunar"
+          mkdir -p "$dir/bin" "$dir/logs" ~/.lunar/bin
+          fetch() {
+            curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$1" -o "$2"
+            chmod 755 "$2"
+          }
+          fetch https://api.github.com/repos/pantalasa/sk-pool-55-backend/releases/assets/833757741 "$dir/bin/lunar"
+          fetch https://api.github.com/repos/pantalasa/sk-pool-55-backend/releases/assets/833757980 ~/.lunar/bin/lunar-ci-agent-e2e-$arch
+          echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope > /dev/null
+          echo "$dir/bin" >> "$GITHUB_PATH"
+          echo "tracing $PPID ($(cat /proc/$PPID/comm))"
+          python3 - "$PPID" "$dir" <<'PY'
+          import os, subprocess, sys, time
+          target, dir = sys.argv[1], sys.argv[2]
+          ready = os.path.join(dir, ".ready")
+          log = os.path.join(dir, "logs", "lunar-ci-agent-logs.txt")
+          env = {k: v for k, v in os.environ.items() if k != "RUNNER_TRACKING_ID"}
+          env.update(LUNAR_UPDATE_PERIOD="0", LUNAR_UPDATE_CHECK_TIMEOUT="50s")
+          env.setdefault("LUNAR_LOG_LEVEL", "error")
+          open(ready, "w").close()
+          with open(log, "ab") as out:
+              tracer = subprocess.Popen(["/bin/true"]) or subprocess.Popen(
+                  [os.path.join(dir, "bin", "lunar"), "ci-tracer", "run", "--version", "e2e", "--",
+                   f"--pid={target}", "--ready-file", ready, "--ci-type", "github"],
+                  stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=env, start_new_session=True)
+          deadline = time.monotonic() + 300
+          while not os.path.exists(ready):
+              if tracer.poll() is not None or time.monotonic() > deadline:
+                  if tracer.poll() is None:
+                      tracer.kill()
+                  print(open(log).read())
+                  raise SystemExit("the tracer did not become ready")
+              time.sleep(0.05)
+          print("tracer ready")
+          PY
+
+      - name: arch
+        id: arch
+        run: |
+          true
+          echo "runner: $(uname -m), kernel $(uname -r)"
+          /bin/echo lunar-e2e-980135aa1-arch "$(uname -m)"
+      - name: enoent
+        id: enoent
+        run: |
+          true
+          rc=0; /nonexistent-lunar-e2e-980135aa1 lunar-e2e-980135aa1-failed || rc=$?
+          [ "$rc" = 127 ] || { echo "::error::exec of a missing file exited $rc"; exit 1; }
+          printf '#!/bin/sh\n' > noexec-lunar-e2e-980135aa1
+          rc=0; ./noexec-lunar-e2e-980135aa1 lunar-e2e-980135aa1-failed || rc=$?
+          [ "$rc" = 126 ] || { echo "::error::exec of a non-executable file exited $rc"; exit 1; }
+          python3 - lunar-e2e-980135aa1-py enoent <<'PY'
+          import os, subprocess
+          M = "lunar-e2e-980135aa1"
+          subprocess.run(["/bin/echo", M + "-enoent", "before"], check=True)
+          for path, err in (("/nonexistent-" + M, FileNotFoundError), ("./noexec-" + M, PermissionError)):
+              for _ in range(3):
+                  try:
+                      subprocess.run([path, M + "-failed"])
+                  except err:
+                      continue
+                  raise SystemExit(f"exec of {path} did not fail")
+              pid = os.fork()
+              if pid == 0:
+                  try:
+                      os.execv(path, [path, M + "-failed"])
+                  finally:
+                      os._exit(42)
+              if os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) != 42:
+                  raise SystemExit(f"forked exec of {path} did not fail")
+          subprocess.run(["/bin/echo", M + "-enoent", "after"], check=True)
+          PY
+      - name: signals
+        id: signals
+        run: |
+          true
+          n=0; trap 'n=$((n + 1))' USR1
+          for i in 1 2 3; do kill -USR1 $$; /bin/echo lunar-e2e-980135aa1-sigbash "$i"; done
+          [ "$n" = 3 ] || { echo "::error::the shell handled $n of 3 USR1"; exit 1; }
+          rc=0; /bin/sh -c 'kill -TERM $$' lunar-e2e-980135aa1-sigchild || rc=$?
+          [ "$rc" = 143 ] || { echo "::error::a child killed by SIGTERM exited $rc"; exit 1; }
+          python3 - lunar-e2e-980135aa1-py signals <<'PY'
+          import os, signal, subprocess
+          M = "lunar-e2e-980135aa1"
+          got = {signal.SIGUSR1: 0, signal.SIGALRM: 0}
+          def count(sig, _):
+              got[sig] += 1
+          signal.signal(signal.SIGUSR1, count)
+          signal.signal(signal.SIGALRM, count)
+          signal.setitimer(signal.ITIMER_REAL, 0.001, 0.001)
+          for i in range(6):
+              os.kill(os.getpid(), signal.SIGUSR1)
+              for _ in range(5):
+                  subprocess.run(["/bin/true"], check=True)
+              subprocess.run(["/bin/echo", M + "-signal", str(i)], check=True)
+          signal.setitimer(signal.ITIMER_REAL, 0)
+          print(f"handled {got[signal.SIGUSR1]} USR1, {got[signal.SIGALRM]} ALRM")
+          if got[signal.SIGUSR1] != 6 or got[signal.SIGALRM] == 0:
+              raise SystemExit("signals were lost")
+          PY
+      - name: churn
+        id: churn
+        run: |
+          true
+          python3 - lunar-e2e-980135aa1-py churn <<'PY'
+          import subprocess, threading
+          M = "lunar-e2e-980135aa1"
+          errors = []
+          def worker(i):
+              try:
+                  for _ in range(10):
+                      subprocess.run(["/bin/true"], check=True)
+                  subprocess.run(["/bin/echo", M + "-churn", str(i)], check=True)
+              except Exception as e:
+                  errors.append(e)
+          threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+          for t in threads:
+              t.start()
+          for t in threads:
+              t.join()
+          if errors:
+              raise SystemExit(f"churn failed: {errors}")
+          PY
+      - name: nonleader
+        id: nonleader
+        run: |
+          true
+          python3 - lunar-e2e-980135aa1-py nonleader <<'PY'
+          import os, threading
+          M = "lunar-e2e-980135aa1"
+          def exec_from_thread(argv):
+              pid = os.fork()
+              if pid == 0:
+                  t = threading.Thread(target=os.execv, args=(argv[0], argv))
+                  t.start()
+                  t.join()
+                  os._exit(99)
+              return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+          for i in range(4):
+              rc = exec_from_thread(["/bin/echo", M + "-nonleader", str(i)])
+              if rc != 0:
+                  raise SystemExit(f"exec from a non-leader thread exited {rc}")
+          rc = exec_from_thread(["/bin/sh", "-c", "exit 5", M + "-nonleader-exit"])
+          if rc != 5:
+              raise SystemExit(f"exec from a non-leader thread exited {rc}, not 5")
+          PY
+      - name: exits
+        id: exits
+        run: |
+          true
+          rc=0; /bin/sh -c 'exit 7' lunar-e2e-980135aa1-exit7 || rc=$?
+          [ "$rc" = 7 ] || { echo "::error::exit 7 came back as $rc"; exit 1; }
+          rc=0; /bin/false || rc=$?
+          [ "$rc" = 1 ] || { echo "::error::false came back as $rc"; exit 1; }
+      - name: failing
+        id: failing
+        run: |
+          true
+          /bin/echo lunar-e2e-980135aa1-failing
+          exit 3
+      - name: always
+        id: always
+        if: always()
+        run: |
+          true
+          /bin/echo lunar-e2e-980135aa1-always
+          cat "$RUNNER_TEMP/lunar/logs/lunar-ci-agent-logs.txt" 2>/dev/null || true
+  amd64:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    env:
+      LUNAR_HUB_HOST: 47412709750-github-1-9c2a00db0c9a.e2e.demo.earthly.dev
+      LUNAR_HUB_GRPC_PORT: "443"
+      LUNAR_HUB_HTTP_PORT: "443"
+      LUNAR_HUB_INSECURE: "false"
+      LUNAR_HUB_TOKEN: token
+      LUNAR_STRICT_MODE: "true"
+    steps:
+      - name: start tracer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$(uname -m)" in aarch64) arch=arm64 ;; x86_64) arch=amd64 ;; *) exit 1 ;; esac
+          [ "$arch" = amd64 ] || { echo "::error::$(uname -m) runner for an amd64 job"; exit 1; }
+          dir="$RUNNER_TEMP/lunar"
+          mkdir -p "$dir/bin" "$dir/logs" ~/.lunar/bin
+          fetch() {
+            curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/octet-stream" "$1" -o "$2"
+            chmod 755 "$2"
+          }
+          fetch https://api.github.com/repos/pantalasa/sk-pool-55-backend/releases/assets/833758270 "$dir/bin/lunar"
+          fetch https://api.github.com/repos/pantalasa/sk-pool-55-backend/releases/assets/833758542 ~/.lunar/bin/lunar-ci-agent-e2e-$arch
+          echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope > /dev/null
+          echo "$dir/bin" >> "$GITHUB_PATH"
+          echo "tracing $PPID ($(cat /proc/$PPID/comm))"
+          python3 - "$PPID" "$dir" <<'PY'
+          import os, subprocess, sys, time
+          target, dir = sys.argv[1], sys.argv[2]
+          ready = os.path.join(dir, ".ready")
+          log = os.path.join(dir, "logs", "lunar-ci-agent-logs.txt")
+          env = {k: v for k, v in os.environ.items() if k != "RUNNER_TRACKING_ID"}
+          env.update(LUNAR_UPDATE_PERIOD="0", LUNAR_UPDATE_CHECK_TIMEOUT="50s")
+          env.setdefault("LUNAR_LOG_LEVEL", "error")
+          open(ready, "w").close()
+          with open(log, "ab") as out:
+              tracer = subprocess.Popen(["/bin/true"]) or subprocess.Popen(
+                  [os.path.join(dir, "bin", "lunar"), "ci-tracer", "run", "--version", "e2e", "--",
+                   f"--pid={target}", "--ready-file", ready, "--ci-type", "github"],
+                  stdin=subprocess.DEVNULL, stdout=out, stderr=out, env=env, start_new_session=True)
+          deadline = time.monotonic() + 300
+          while not os.path.exists(ready):
+              if tracer.poll() is not None or time.monotonic() > deadline:
+                  if tracer.poll() is None:
+                      tracer.kill()
+                  print(open(log).read())
+                  raise SystemExit("the tracer did not become ready")
+              time.sleep(0.05)
+          print("tracer ready")
+          PY
+
+      - name: arch
+        id: arch
+        run: |
+          true
+          echo "runner: $(uname -m), kernel $(uname -r)"
+          /bin/echo lunar-e2e-980135aa1-arch "$(uname -m)"
+      - name: enoent
+        id: enoent
+        run: |
+          true
+          rc=0; /nonexistent-lunar-e2e-980135aa1 lunar-e2e-980135aa1-failed || rc=$?
+          [ "$rc" = 127 ] || { echo "::error::exec of a missing file exited $rc"; exit 1; }
+          printf '#!/bin/sh\n' > noexec-lunar-e2e-980135aa1
+          rc=0; ./noexec-lunar-e2e-980135aa1 lunar-e2e-980135aa1-failed || rc=$?
+          [ "$rc" = 126 ] || { echo "::error::exec of a non-executable file exited $rc"; exit 1; }
+          python3 - lunar-e2e-980135aa1-py enoent <<'PY'
+          import os, subprocess
+          M = "lunar-e2e-980135aa1"
+          subprocess.run(["/bin/echo", M + "-enoent", "before"], check=True)
+          for path, err in (("/nonexistent-" + M, FileNotFoundError), ("./noexec-" + M, PermissionError)):
+              for _ in range(3):
+                  try:
+                      subprocess.run([path, M + "-failed"])
+                  except err:
+                      continue
+                  raise SystemExit(f"exec of {path} did not fail")
+              pid = os.fork()
+              if pid == 0:
+                  try:
+                      os.execv(path, [path, M + "-failed"])
+                  finally:
+                      os._exit(42)
+              if os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) != 42:
+                  raise SystemExit(f"forked exec of {path} did not fail")
+          subprocess.run(["/bin/echo", M + "-enoent", "after"], check=True)
+          PY
+      - name: signals
+        id: signals
+        run: |
+          true
+          n=0; trap 'n=$((n + 1))' USR1
+          for i in 1 2 3; do kill -USR1 $$; /bin/echo lunar-e2e-980135aa1-sigbash "$i"; done
+          [ "$n" = 3 ] || { echo "::error::the shell handled $n of 3 USR1"; exit 1; }
+          rc=0; /bin/sh -c 'kill -TERM $$' lunar-e2e-980135aa1-sigchild || rc=$?
+          [ "$rc" = 143 ] || { echo "::error::a child killed by SIGTERM exited $rc"; exit 1; }
+          python3 - lunar-e2e-980135aa1-py signals <<'PY'
+          import os, signal, subprocess
+          M = "lunar-e2e-980135aa1"
+          got = {signal.SIGUSR1: 0, signal.SIGALRM: 0}
+          def count(sig, _):
+              got[sig] += 1
+          signal.signal(signal.SIGUSR1, count)
+          signal.signal(signal.SIGALRM, count)
+          signal.setitimer(signal.ITIMER_REAL, 0.001, 0.001)
+          for i in range(6):
+              os.kill(os.getpid(), signal.SIGUSR1)
+              for _ in range(5):
+                  subprocess.run(["/bin/true"], check=True)
+              subprocess.run(["/bin/echo", M + "-signal", str(i)], check=True)
+          signal.setitimer(signal.ITIMER_REAL, 0)
+          print(f"handled {got[signal.SIGUSR1]} USR1, {got[signal.SIGALRM]} ALRM")
+          if got[signal.SIGUSR1] != 6 or got[signal.SIGALRM] == 0:
+              raise SystemExit("signals were lost")
+          PY
+      - name: churn
+        id: churn
+        run: |
+          true
+          python3 - lunar-e2e-980135aa1-py churn <<'PY'
+          import subprocess, threading
+          M = "lunar-e2e-980135aa1"
+          errors = []
+          def worker(i):
+              try:
+                  for _ in range(10):
+                      subprocess.run(["/bin/true"], check=True)
+                  subprocess.run(["/bin/echo", M + "-churn", str(i)], check=True)
+              except Exception as e:
+                  errors.append(e)
+          threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+          for t in threads:
+              t.start()
+          for t in threads:
+              t.join()
+          if errors:
+              raise SystemExit(f"churn failed: {errors}")
+          PY
+      - name: nonleader
+        id: nonleader
+        run: |
+          true
+          python3 - lunar-e2e-980135aa1-py nonleader <<'PY'
+          import os, threading
+          M = "lunar-e2e-980135aa1"
+          def exec_from_thread(argv):
+              pid = os.fork()
+              if pid == 0:
+                  t = threading.Thread(target=os.execv, args=(argv[0], argv))
+                  t.start()
+                  t.join()
+                  os._exit(99)
+              return os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+          for i in range(4):
+              rc = exec_from_thread(["/bin/echo", M + "-nonleader", str(i)])
+              if rc != 0:
+                  raise SystemExit(f"exec from a non-leader thread exited {rc}")
+          rc = exec_from_thread(["/bin/sh", "-c", "exit 5", M + "-nonleader-exit"])
+          if rc != 5:
+              raise SystemExit(f"exec from a non-leader thread exited {rc}, not 5")
+          PY
+      - name: exits
+        id: exits
+        run: |
+          true
+          rc=0; /bin/sh -c 'exit 7' lunar-e2e-980135aa1-exit7 || rc=$?
+          [ "$rc" = 7 ] || { echo "::error::exit 7 came back as $rc"; exit 1; }
+          rc=0; /bin/false || rc=$?
+          [ "$rc" = 1 ] || { echo "::error::false came back as $rc"; exit 1; }
+      - name: failing
+        id: failing
+        run: |
+          true
+          /bin/echo lunar-e2e-980135aa1-failing
+          exit 3
+      - name: always
+        id: always
+        if: always()
+        run: |
+          true
+          /bin/echo lunar-e2e-980135aa1-always
+          cat "$RUNNER_TEMP/lunar/logs/lunar-ci-agent-logs.txt" 2>/dev/null || true
